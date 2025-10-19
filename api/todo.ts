@@ -209,9 +209,9 @@ export const formatOrder = async (
     );
 
     return {
-      id: cartItem.variation.id, // Variation's stream_id (not item_id)
-      item_id: cartItem.menuItemId, // Parent item's stream_id
-      category_id: cartItem.menuCategoryId, // Category stream_id
+      id: cartItem.variation.id,
+      item_id: cartItem.menuItemId,
+      category_id: cartItem.menuCategoryId,
       name: cartItem.itemName,
       quantity: cartItem.quantity,
       price: cartItem.itemPrice, // Excludes modifiers
@@ -221,84 +221,112 @@ export const formatOrder = async (
     };
   });
 
-  // step 3: Calculate subtotal (items + modifiers)
+  // step 3: Batch fetch all item and tax data
+  // avoid duplicate items
+  const uniqueItems = new Map<string, { categoryId: string; itemId: string }>();
+
+  for (const cartItem of order.cart) {
+    const key = `${cartItem.menuCategoryId}/${cartItem.menuItemId}`;
+    if (!uniqueItems.has(key)) {
+      uniqueItems.set(key, {
+        categoryId: cartItem.menuCategoryId,
+        itemId: cartItem.menuItemId,
+      });
+    }
+  }
+
+  const itemDocPromises = Array.from(uniqueItems.values()).map(({ categoryId, itemId }) =>
+    brand
+      .collection("item_categories")
+      .doc(categoryId)
+      .collection("items")
+      .doc(itemId)
+      .get()
+  );
+
+  const itemDocs = await Promise.all(itemDocPromises);
+
+  // lookup map for item data by categoryId/itemId when calculating tax
+  const itemDataMap = new Map<string, any>();
+  // taxIds to fetch
+  const uniqueTaxIds = new Set<string>();
+
+  let itemIndex = 0;
+  for (const { categoryId, itemId } of uniqueItems.values()) {
+    const itemDoc = itemDocs[itemIndex++];
+    const key = `${categoryId}/${itemId}`;
+
+    if (!itemDoc.exists) {
+      // fail order if any item is missing
+      throw new Error(
+        `Order validation failed: Item ${itemId} not found in category ${categoryId} for order ${newOrderId}`
+      );
+    }
+
+    const itemData = itemDoc.data();
+    itemDataMap.set(key, itemData);
+
+    if (itemData?.tax_ids) {
+      itemData.tax_ids.forEach((taxId: string) => uniqueTaxIds.add(taxId));
+    }
+  }
+
+  const taxDocPromises = Array.from(uniqueTaxIds).map((taxId) =>
+    brand.collection("taxes").doc(taxId).get()
+  );
+
+  const taxDocs = await Promise.all(taxDocPromises);
+
+  // map taxId -> tax data
+  const taxDataMap = new Map<string, any>();
+  let taxIndex = 0;
+  for (const taxId of uniqueTaxIds) {
+    const taxDoc = taxDocs[taxIndex++];
+
+    if (!taxDoc.exists) {
+      // fail order if any tax is missing
+      throw new Error(`Order validation failed: Tax ${taxId} not found for order ${newOrderId}`);
+    }
+
+    taxDataMap.set(taxId, taxDoc.data());
+  }
+
+  // step 4: Calculate subtotal and tax using cached data
   // Subtotal = sum of (item prices + modifier prices) × quantities
+  // Tax = sum of (item subtotal × tax rates) for each item, excluding inclusive taxes
   let subtotal = 0;
+  let totalTax = 0;
 
   for (const cartItem of order.cart) {
     // Add base item cost
-    const itemCost = cartItem.itemPrice * cartItem.quantity;
-    subtotal += itemCost;
+    let itemCost = cartItem.itemPrice * cartItem.quantity;
 
     // Add modifier costs, multiply by modifier quantity and item quantity
     for (const modifier of cartItem.modifiers) {
       const modifierCost =
         modifier.modifierPrice * modifier.quantity * cartItem.quantity;
-      subtotal += modifierCost;
+      itemCost += modifierCost;
     }
-  }
 
-  newOrder.subtotal = Math.round(subtotal); // fix floating point issues
+    subtotal += itemCost;
 
-  // step 4: Query Firestore for tax information
-  // 1. Query item documents to get tax_ids
-  // 2. Query tax documents to get tax rates
+    const key = `${cartItem.menuCategoryId}/${cartItem.menuItemId}`;
+    const itemData = itemDataMap.get(key);
 
-  // Build a map of categoryId and itemIds
-  const categoryItemMap = new Map<string, Set<string>>();
-  for (const cartItem of order.cart) {
-    if (!categoryItemMap.has(cartItem.menuCategoryId)) {
-      categoryItemMap.set(cartItem.menuCategoryId, new Set());
-    }
-    categoryItemMap.get(cartItem.menuCategoryId)!.add(cartItem.menuItemId);
-  }
+    if (itemData?.tax_ids) {
+      for (const taxId of itemData.tax_ids) {
+        const taxData = taxDataMap.get(taxId);
 
-  const itemTaxIds = new Set<string>();
-
-  for (const [categoryId, itemIds] of categoryItemMap.entries()) {
-    for (const itemId of itemIds) {
-      // Query the item document to get tax_ids
-      const itemDoc = await brand
-        .collection("item_categories")
-        .doc(categoryId)
-        .collection("items")
-        .doc(itemId)
-        .get();
-
-      if (!itemDoc.exists) {
-        // fail order if item not found
-        throw new Error(`Item ${itemId} not found in category ${categoryId}`);
-      }
-
-      const itemData = itemDoc.data();
-
-      if (itemData?.tax_ids && Array.isArray(itemData.tax_ids)) {
-        itemData.tax_ids.forEach((taxId: string) => itemTaxIds.add(taxId));
+        if (taxData?.rate !== undefined && !taxData.is_inclusive) {
+          // Accumulate fractional amounts, round at the end to avoid rounding errors
+          totalTax += itemCost * taxData.rate / 100;
+        }
       }
     }
   }
 
-  // step 5: Calculate tax based on tax rates
-  // Query tax documents to get rates and calculate total tax
-  let totalTax = 0;
-
-  for (const taxId of itemTaxIds) {
-    const taxDoc = await brand.collection("taxes").doc(taxId).get();
-
-    if (!taxDoc.exists) {
-      // fail order if tax not found
-      throw new Error(`Tax ${taxId} not found`);
-    }
-
-    const taxData = taxDoc.data();
-    if (taxData?.rate !== undefined) {
-      // Apply tax rate to subtotal as a percentage
-      const taxAmount = Math.round((newOrder.subtotal * taxData.rate) / 100);
-      totalTax += taxAmount;
-    }
-  }
-
-  newOrder.tax = totalTax;
+  newOrder.subtotal = Math.round(subtotal); // avoid floating point issues
+  newOrder.tax = Math.round(totalTax);
 
   return newOrder;
 };
